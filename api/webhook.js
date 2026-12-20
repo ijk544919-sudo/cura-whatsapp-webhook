@@ -1,11 +1,11 @@
 // Drop-in replacement for api/webhook.js in https://github.com/ijk544919-sudo/cura-whatsapp-webhook
-// Keeps POST /api/webhook working with Twilio Sandbox AND exposes GET /api/webhook JSON feed for the CURA Android app.
+// Keeps POST /api/webhook working with Twilio Sandbox AND exposes GET /api/webhook JSON feed for the CURA dashboard.
 // Optional environment variables in Vercel (Settings -> Environment Variables):
-//   TWILIO_AUTH_TOKEN          - enables HMAC-SHA1 X-Twilio-Signature check when VERIFY_TWILIO_SIGNATURE=true
-//   VERIFY_TWILIO_SIGNATURE    - set to "true" to enforce signature validation
-//   GEMINI_API_KEY             - enables Gemini structured Hinglish extraction (falls back safely if unset)
-//   SUPABASE_URL               - optional Supabase project URL for durable persistence across cold starts
-//   SUPABASE_SERVICE_ROLE_KEY  - optional Supabase key for reading/writing ops_items & raw_messages
+//   TWILIO_AUTH_TOKEN      - enables HMAC-SHA1 X-Twilio-Signature check when VERIFY_TWILIO_SIGNATURE=true
+//   VERIFY_TWILIO_SIGNATURE - set to "true" to enforce signature validation
+//   GEMINI_API_KEY         - enables Gemini structured Hinglish extraction (falls back safely if unset)
+//   SUPABASE_URL           - optional Supabase project URL for durable persistence across cold starts
+//   SUPABASE_SERVICE_ROLE_KEY - optional Supabase key for reading/writing ops_items & raw_messages
 
 const crypto = require('crypto');
 
@@ -30,72 +30,125 @@ function escapeXml(str) {
   });
 }
 
-function twimlReply(res, messageText) {
-  res.setHeader('Content-Type', 'text/xml; charset=utf-8');
-  const xml = messageText
-    ? `<?xml version="1.0" encoding="UTF-8"?><Response><Message>${escapeXml(messageText)}</Message></Response>`
-    : `<?xml version="1.0" encoding="UTF-8"?><Response></Response>`;
+function twimlResponse(res, messageText) {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?><Response><Message>${escapeXml(messageText)}</Message></Response>`;
+  res.setHeader('Content-Type', 'text/xml');
   return res.status(200).send(xml);
+}
+
+function setCors(res) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 }
 
 async function readRawBody(req) {
   if (typeof req.body === 'string') return req.body;
-  if (Buffer.isBuffer(req.body)) return req.body.toString('utf8');
+  if (req.body && typeof req.body === 'object') return null; // already parsed by Vercel
   return new Promise((resolve, reject) => {
-    const chunks = [];
-    req.on('data', (chunk) => chunks.push(chunk));
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    let data = '';
+    req.on('data', (chunk) => { data += chunk; });
+    req.on('end', () => resolve(data));
     req.on('error', reject);
   });
 }
 
-async function parseFormParams(req) {
-  const ct = String(req.headers['content-type'] || '').toLowerCase();
-  if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body) && Object.keys(req.body).length > 0) {
+async function parseRequestBody(req) {
+  if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
     return req.body;
   }
   const raw = await readRawBody(req);
   if (!raw) return {};
-  if (ct.includes('application/json')) {
+  const contentType = String(req.headers['content-type'] || '').toLowerCase();
+  if (contentType.includes('application/json')) {
     try { return JSON.parse(raw); } catch { return {}; }
   }
-  const params = {};
-  const sp = new URLSearchParams(raw);
-  for (const [k, v] of sp.entries()) params[k] = v;
-  return params;
+  const params = new URLSearchParams(raw);
+  const obj = {};
+  for (const [k, v] of params.entries()) obj[k] = v;
+  return obj;
 }
 
 function verifyTwilioSignature(req, params) {
   if (process.env.VERIFY_TWILIO_SIGNATURE !== 'true') return true;
   const authToken = process.env.TWILIO_AUTH_TOKEN;
-  if (!authToken) return true;
   const signature = req.headers['x-twilio-signature'];
-  if (!signature) return false;
+  if (!authToken || !signature) return false;
+
   const proto = req.headers['x-forwarded-proto'] || 'https';
   const host = req.headers['x-forwarded-host'] || req.headers.host;
   const url = `${proto}://${host}${req.url}`;
+
   const sortedKeys = Object.keys(params).sort();
   let data = url;
   for (const key of sortedKeys) {
     data += key + params[key];
   }
-  const expected = crypto.createHmac('sha1', authToken).update(Buffer.from(data, 'utf-8')).digest('base64');
-  const sigBuf = Buffer.from(signature);
+
+  const expected = crypto
+    .createHmac('sha1', authToken)
+    .update(Buffer.from(data, 'utf-8'))
+    .digest('base64');
+
+  const sigBuf = Buffer.from(String(signature));
   const expBuf = Buffer.from(expected);
   if (sigBuf.length !== expBuf.length) return false;
   return crypto.timingSafeEqual(sigBuf, expBuf);
 }
 
-async function extractWithGeminiOrFallback(rawText) {
+function heuristicExtract(rawText, senderName) {
+  const text = String(rawText || '').trim();
+  const lower = text.toLowerCase();
+
+  if (!text || text.length < 4 || /^(hi|hello|good morning|gm|ok|thanks|thank you|chai|bhai)$/.test(lower)) {
+    return {
+      type: 'NOISE',
+      party_name: null,
+      summary: text || 'Empty message',
+      quantity: null,
+      old_rate: null,
+      new_rate: null,
+      estimated_amount_inr: null,
+      owner: senderName || 'Unassigned',
+      due_at: null,
+      urgency: 'LOW',
+      confidence: 0.9,
+      source: 'Fallback'
+    };
+  }
+
+  let type = 'ORDER';
+  let urgency = 'MEDIUM';
+  if (/(rate|price|rupaye|rs\.?|₹|badha|kam kiya)/.test(lower)) {
+    type = 'RATE_CHANGE';
+    urgency = 'HIGH';
+  } else if (/(hold|block|late|truck|nahi aaya|delay|stuck|issue|problem)/.test(lower)) {
+    type = 'BLOCKER';
+    urgency = 'HIGH';
+  }
+
+  return {
+    type,
+    party_name: senderName || null,
+    summary: text.slice(0, 120),
+    quantity: null,
+    old_rate: null,
+    new_rate: null,
+    estimated_amount_inr: null,
+    owner: senderName || 'Unassigned',
+    due_at: null,
+    urgency,
+    confidence: 0.65,
+    source: 'Fallback'
+  };
+}
+
+async function extractWithGemini(rawText, senderName) {
   const apiKey = process.env.GEMINI_API_KEY;
-  if (apiKey) {
-    try {
-      const nowIST = new Date().toLocaleString('en-IN', {
-        timeZone: 'Asia/Kolkata',
-        dateStyle: 'full',
-        timeStyle: 'short',
-      });
-      const prompt = `You are CURA, an operations AI for Indian B2B factories.
+  if (!apiKey) return heuristicExtract(rawText, senderName);
+
+  const nowIST = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().replace('Z', '+05:30');
+  const prompt = `You are CURA, an operations AI for Indian B2B factories.
 Current IST Time: ${nowIST}
 Incoming WhatsApp message: "${rawText}"
 Return strict JSON with keys:
@@ -110,345 +163,302 @@ Return strict JSON with keys:
 - due_at: ISO-8601 +05:30 string or null
 - urgency: "HIGH" | "MEDIUM" | "LOW"
 - confidence: number 0.0 to 1.0`;
-      const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
-      const r = await fetch(geminiUrl, {
+
+  try {
+    const resp = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { responseMimeType: 'application/json', temperature: 0.1 },
-        }),
-      });
-      if (r.ok) {
-        const json = await r.json();
-        const text = json?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (text) {
-          const parsed = JSON.parse(text);
-          return { ...parsed, source: 'Twilio · Gemini' };
-        }
+          generationConfig: { responseMimeType: 'application/json', temperature: 0.1 }
+        })
       }
-    } catch (err) {
-      console.warn('Gemini extraction fallback triggered:', err.message);
-    }
+    );
+    if (!resp.ok) throw new Error(`Gemini HTTP ${resp.status}`);
+    const data = await resp.json();
+    const rawJson = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (!rawJson) throw new Error('Empty Gemini response');
+    const parsed = JSON.parse(rawJson);
+    return {
+      type: ['ORDER', 'BLOCKER', 'RATE_CHANGE', 'NOISE'].includes(parsed.type) ? parsed.type : 'ORDER',
+      party_name: parsed.party_name || null,
+      summary: parsed.summary || rawText.slice(0, 120),
+      quantity: parsed.quantity || null,
+      old_rate: parsed.old_rate || null,
+      new_rate: parsed.new_rate || null,
+      estimated_amount_inr: Number.isFinite(Number(parsed.estimated_amount_inr)) ? Number(parsed.estimated_amount_inr) : null,
+      owner: parsed.owner || senderName || 'Unassigned',
+      due_at: parsed.due_at || null,
+      urgency: ['HIGH', 'MEDIUM', 'LOW'].includes(parsed.urgency) ? parsed.urgency : 'MEDIUM',
+      confidence: typeof parsed.confidence === 'number' ? parsed.confidence : 0.8,
+      source: 'Gemini 2.5 Flash'
+    };
+  } catch (err) {
+    console.warn('[CURA] Gemini extraction fallback:', err.message);
+    return heuristicExtract(rawText, senderName);
   }
-  // Deterministic lightweight fallback so Twilio never receives a 500
-  const lower = rawText.toLowerCase();
-  if (/^(hi|hello|good morning|gm|ok|thanks|thank you|chai|bhai)/.test(lower) && rawText.length < 40) {
-    return { type: 'NOISE', summary: rawText, owner: 'Unassigned', urgency: 'LOW', confidence: 0.9, source: 'Twilio · Rules' };
-  }
-  const type = /(rate|price|rupaye|rs\.?|₹|badha|kam kiya)/.test(lower)
-    ? 'RATE_CHANGE'
-    : /(hold|block|late|truck|nahi aaya|delay|stuck|issue|problem)/.test(lower)
-      ? 'BLOCKER'
-      : 'ORDER';
-  return {
-    type,
-    party_name: null,
-    summary: rawText.slice(0, 120),
-    quantity: null,
-    old_rate: null,
-    new_rate: null,
-    estimated_amount_inr: null,
-    owner: 'Unassigned',
-    due_at: null,
-    urgency: type === 'BLOCKER' ? 'HIGH' : 'MEDIUM',
-    confidence: type === 'RATE_CHANGE' ? 0.78 : 0.88,
-    source: 'Twilio · Rules',
-  };
+}
+
+// --- Persistence Layer (Supabase REST if configured, else in-memory) ---
+function hasSupabase() {
+  return Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY);
 }
 
 async function supabaseFetch(path, options = {}) {
-  const base = process.env.SUPABASE_URL;
+  const base = process.env.SUPABASE_URL.replace(/\/$/, '');
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!base || !key) return null;
-  const res = await fetch(`${base.replace(/\/$/, '')}/rest/v1/${path}`, {
+  const resp = await fetch(`${base}/rest/v1/${path}`, {
     ...options,
     headers: {
       apikey: key,
       Authorization: `Bearer ${key}`,
       'Content-Type': 'application/json',
-      Prefer: 'return=representation',
-      ...(options.headers || {}),
-    },
+      ...(options.headers || {})
+    }
   });
-  if (!res.ok) {
-    console.warn('Supabase REST warning:', res.status, await res.text());
-    return null;
+  if (!resp.ok) {
+    const text = await resp.text();
+    throw new Error(`Supabase ${resp.status}: ${text}`);
   }
-  return res.json();
+  const text = await resp.text();
+  return text ? JSON.parse(text) : null;
 }
 
-function hasSupabase() {
-  return Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY);
+async function isDuplicateMessageSid(messageSid) {
+  if (!messageSid) return false;
+  if (hasSupabase()) {
+    try {
+      const rows = await supabaseFetch(`raw_messages?message_sid=eq.${encodeURIComponent(messageSid)}&select=id&limit=1`);
+      return Array.isArray(rows) && rows.length > 0;
+    } catch { /* fall through */ }
+  }
+  return seenMessageSids.has(messageSid);
+}
+
+async function recordRawMessage(msg) {
+  if (msg.message_sid) seenMessageSids.add(msg.message_sid);
+  memoryMessages.unshift(msg);
+  if (memoryMessages.length > 100) memoryMessages.pop();
+
+  if (hasSupabase()) {
+    try {
+      await supabaseFetch('raw_messages', {
+        method: 'POST',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify(msg)
+      });
+    } catch (err) {
+      console.warn('[CURA] Supabase raw_messages insert failed:', err.message);
+    }
+  }
+}
+
+async function getLatestPendingItemForSender(senderPhone) {
+  if (hasSupabase()) {
+    try {
+      const rows = await supabaseFetch(
+        `ops_items?sender_phone=eq.${encodeURIComponent(senderPhone)}&status=eq.PENDING_CONFIRM&order=created_at.desc&limit=1`
+      );
+      if (Array.isArray(rows) && rows.length > 0) return rows[0];
+    } catch (err) {
+      console.warn('[CURA] Supabase pending lookup failed:', err.message);
+    }
+  }
+  return memoryItems.find((i) => i.sender_phone === senderPhone && i.status === 'PENDING_CONFIRM') || null;
+}
+
+async function updateItemStatus(id, newStatus) {
+  const mem = memoryItems.find((i) => i.id === id);
+  if (mem) mem.status = newStatus;
+
+  if (hasSupabase()) {
+    try {
+      await supabaseFetch(`ops_items?id=eq.${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({ status: newStatus })
+      });
+    } catch (err) {
+      console.warn('[CURA] Supabase update failed:', err.message);
+    }
+  }
+}
+
+async function insertOpsItem(item) {
+  memoryItems.unshift(item);
+  if (memoryItems.length > 200) memoryItems.pop();
+
+  if (hasSupabase()) {
+    try {
+      const rows = await supabaseFetch('ops_items', {
+        method: 'POST',
+        headers: { Prefer: 'return=representation' },
+        body: JSON.stringify(item)
+      });
+      if (Array.isArray(rows) && rows[0]) return rows[0];
+    } catch (err) {
+      console.warn('[CURA] Supabase ops_items insert failed:', err.message);
+    }
+  }
+  return item;
+}
+
+async function fetchDashboardState() {
+  if (hasSupabase()) {
+    try {
+      const [items, messages] = await Promise.all([
+        supabaseFetch('ops_items?order=created_at.desc&limit=50'),
+        supabaseFetch('raw_messages?order=created_at.desc&limit=50')
+      ]);
+      return { items: items || [], messages: messages || [], storage: 'supabase' };
+    } catch (err) {
+      console.warn('[CURA] Supabase fetch failed, using memory:', err.message);
+    }
+  }
+  return { items: memoryItems, messages: memoryMessages, storage: 'memory' };
 }
 
 module.exports = async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-  if (req.method === 'OPTIONS') return res.status(204).end();
+  setCors(res);
+  if (req.method === 'OPTIONS') return res.status(200).end();
 
-  // GET /api/webhook — live JSON sync feed for CURA Android app
+  // GET /api/webhook -> JSON feed for the CURA Live Operations Command Center
   if (req.method === 'GET') {
-    try {
-      if (hasSupabase()) {
-        const items = (await supabaseFetch('ops_items?order=created_at.desc&limit=50')) || [];
-        const messages = (await supabaseFetch('raw_messages?order=created_at.asc&limit=80')) || [];
-        return res.status(200).json({ ok: true, webhook_version: 2, storage: 'supabase', items, messages });
-      }
-      return res.status(200).json({
-        ok: true,
-        webhook_version: 2,
-        storage: 'memory',
-        items: memoryItems.slice().reverse(),
-        messages: memoryMessages.slice(-80),
-      });
-    } catch (err) {
-      console.error('GET /api/webhook error:', err);
-      return res.status(200).json({ ok: true, webhook_version: 2, storage: 'memory', items: memoryItems, messages: memoryMessages });
-    }
+    const state = await fetchDashboardState();
+    return res.status(200).json({
+      ok: true,
+      storage: state.storage,
+      geminiEnabled: Boolean(process.env.GEMINI_API_KEY),
+      items: state.items,
+      messages: state.messages
+    });
   }
 
   if (req.method !== 'POST') {
-    return res.status(405).json({ ok: false, error: 'Method not allowed' });
+    return res.status(405).json({ error: 'Method Not Allowed' });
   }
 
   try {
-    const params = await parseFormParams(req);
-    if (!verifyTwilioSignature(req, params)) {
-      return res.status(403).send('Invalid Twilio signature');
-    }
-    const body = String(params.Body || '').trim();
-    const from = String(params.From || 'whatsapp:unknown').trim();
-    const messageSid = String(params.MessageSid || '').trim();
-    if (!body) {
-      return twimlReply(res, 'Send an order, blocker, rate update, or reply YES/NO.');
+    const body = await parseRequestBody(req);
+
+    // Optional JSON action from dashboard (approve / reject / resolve)
+    if (body && body.action === 'UPDATE_STATUS' && body.id && body.status) {
+      await updateItemStatus(body.id, body.status);
+      return res.status(200).json({ ok: true, id: body.id, status: body.status });
     }
 
-    // Deduplicate Twilio retries by MessageSid (memory + Supabase)
-    if (messageSid) {
-      if (seenMessageSids.has(messageSid)) {
-        return twimlReply(res, '');
-      }
-      if (hasSupabase()) {
-        const dup = await supabaseFetch(`raw_messages?message_sid=eq.${encodeURIComponent(messageSid)}&select=id&limit=1`);
-        if (dup && dup.length > 0) {
-          seenMessageSids.add(messageSid);
-          return twimlReply(res, '');
-        }
-      }
-      seenMessageSids.add(messageSid);
-      if (seenMessageSids.size > 500) {
-        seenMessageSids.delete(seenMessageSids.values().next().value);
-      }
+    if (!verifyTwilioSignature(req, body)) {
+      return res.status(403).send('Forbidden: Invalid Twilio Signature');
     }
 
-    const nowMs = Date.now();
-    const nowIso = new Date(nowMs).toISOString();
-    const inboundId = messageSid || crypto.randomUUID();
-    const inboundRow = {
-      id: inboundId,
-      message_sid: messageSid || null,
-      sender_phone: from,
-      body,
-      direction: 'INBOUND',
-      created_at: nowIso,
-      created_at_millis: nowMs,
-    };
-    memoryMessages.push(inboundRow);
-    if (hasSupabase()) {
-      await supabaseFetch('raw_messages', {
-        method: 'POST',
-        body: JSON.stringify({
-          message_sid: messageSid || null,
-          sender_phone: from,
-          body,
-          direction: 'INBOUND',
-        }),
-      });
+    const messageSid = body.MessageSid || body.SmsMessageSid || `sim-${Date.now()}`;
+    const from = body.From || 'whatsapp:+910000000000';
+    const rawText = String(body.Body || '').trim();
+    const senderName = body.ProfileName || from.replace('whatsapp:', '');
+
+    if (!rawText) {
+      return twimlResponse(res, 'CURA received an empty message.');
     }
 
-    // Deterministic YES / NO Interceptor (0 AI Calls)
-    const upper = body.toUpperCase().replace(/[^A-Z ]/g, '').trim();
-    if (CONFIRM_WORDS.has(upper) || CANCEL_WORDS.has(upper)) {
-      const isConfirm = CONFIRM_WORDS.has(upper);
-      const nextStatus = isConfirm ? 'ACTIVE' : 'DISCARDED';
-      let pending = memoryItems
-        .slice()
-        .reverse()
-        .find((it) => it.sender_phone === from && it.status === 'PENDING_CONFIRM');
-      if (!pending && hasSupabase()) {
-        const rows = await supabaseFetch(`ops_items?sender_phone=eq.${encodeURIComponent(from)}&status=eq.PENDING_CONFIRM&order=created_at.desc&limit=1`);
-        if (rows && rows.length > 0) pending = rows[0];
-      }
-      if (!pending) {
-        const msg = 'No pending CURA item found to confirm or discard.';
-        memoryMessages.push({
+    // 1. Idempotency check
+    if (await isDuplicateMessageSid(messageSid)) {
+      return twimlResponse(res, '');
+    }
+
+    // 2. Check for YES / NO confirmation reply to a pending guardrail ticket
+    const normalized = rawText.toUpperCase().replace(/[^A-Z ]/g, '').trim();
+    if (CONFIRM_WORDS.has(normalized) || CANCEL_WORDS.has(normalized)) {
+      const pending = await getLatestPendingItemForSender(from);
+      if (pending) {
+        const isConfirm = CONFIRM_WORDS.has(normalized);
+        const nextStatus = isConfirm ? 'OPEN' : 'DISMISSED';
+        await updateItemStatus(pending.id, nextStatus);
+        await recordRawMessage({
           id: crypto.randomUUID(),
+          message_sid: messageSid,
           sender_phone: from,
-          body: msg,
-          direction: 'OUTBOUND',
-          route_badge: '0 AI Calls · Interceptor',
-          created_at: new Date().toISOString(),
-          created_at_millis: Date.now(),
+          sender_name: senderName,
+          raw_text: rawText,
+          direction: 'INBOUND',
+          classification: isConfirm ? 'CONFIRMATION_YES' : 'CONFIRMATION_NO',
+          status_label: isConfirm ? 'Confirmed -> LIVE' : 'Dismissed',
+          created_at: new Date().toISOString()
         });
-        if (hasSupabase()) {
-          await supabaseFetch('raw_messages', {
-            method: 'POST',
-            body: JSON.stringify({
-              sender_phone: from,
-              body: msg,
-              direction: 'OUTBOUND',
-              route_badge: '0 AI Calls · Interceptor',
-            }),
-          });
-        }
-        return twimlReply(res, msg);
+        const reply = isConfirm
+          ? `Confirmed! "${pending.party_name || 'Ticket'}: ${pending.summary}" is now LIVE on CURA.`
+          : `Dismissed "${pending.party_name || 'Ticket'}: ${pending.summary}".`;
+        return twimlResponse(res, reply);
       }
-
-      pending.status = nextStatus;
-      if (hasSupabase() && pending.id) {
-        await supabaseFetch(`ops_items?id=eq.${encodeURIComponent(pending.id)}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ status: nextStatus }),
-        });
-      }
-      const reply = isConfirm
-        ? `Confirmed! "${pending.party_name || 'Ticket'}: ${pending.summary}" is now LIVE on CURA.`
-        : `Dismissed "${pending.party_name || 'Ticket'}: ${pending.summary}".`;
-
-      memoryMessages.push({
-        id: crypto.randomUUID(),
-        sender_phone: from,
-        body: reply,
-        direction: 'OUTBOUND',
-        route_badge: '0 AI Calls · Interceptor',
-        linked_ops_item_id: pending.id,
-        created_at: new Date().toISOString(),
-        created_at_millis: Date.now(),
-      });
-      if (hasSupabase()) {
-        await supabaseFetch('raw_messages', {
-          method: 'POST',
-          body: JSON.stringify({
-            sender_phone: from,
-            body: reply,
-            direction: 'OUTBOUND',
-            route_badge: '0 AI Calls · Interceptor',
-            linked_ops_item_id: pending.id,
-          }),
-        });
-      }
-      return twimlReply(res, reply);
     }
 
-    // Structured extraction
-    const extracted = await extractWithGeminiOrFallback(body);
+    // 3. Extract structured operational signal (Gemini or fallback)
+    const extracted = await extractWithGemini(rawText, senderName);
+
     if (extracted.type === 'NOISE') {
-      memoryMessages.push({
+      await recordRawMessage({
         id: crypto.randomUUID(),
+        message_sid: messageSid,
         sender_phone: from,
-        body: 'Silent drop: casual message filtered from board.',
-        direction: 'OUTBOUND',
-        route_badge: `Noise Filtered · ${extracted.source}`,
-        created_at: new Date().toISOString(),
-        created_at_millis: Date.now(),
+        sender_name: senderName,
+        raw_text: rawText,
+        direction: 'INBOUND',
+        classification: 'NOISE',
+        status_label: `Noise Filtered · ${extracted.source}`,
+        created_at: new Date().toISOString()
       });
-      if (hasSupabase()) {
-        await supabaseFetch('raw_messages', {
-          method: 'POST',
-          body: JSON.stringify({
-            sender_phone: from,
-            body: 'Silent drop: casual message filtered from board.',
-            direction: 'OUTBOUND',
-            route_badge: `Noise Filtered · ${extracted.source}`,
-          }),
-        });
-      }
-      return twimlReply(res, '');
+      return twimlResponse(res, '');
     }
 
-    const needsConfirm = extracted.type === 'RATE_CHANGE' || (extracted.confidence || 0) < 0.85;
-    const status = needsConfirm ? 'PENDING_CONFIRM' : 'ACTIVE';
-    const itemId = crypto.randomUUID();
-    const item = {
-      id: itemId,
-      message_sid: messageSid || null,
-      sender_phone: from,
-      type: extracted.type || 'ORDER',
+    // 4. Guardrail routing: low confidence, high-value (>1L INR), or rate changes need YES/NO confirm
+    const needsConfirm =
+      extracted.confidence < 0.7 ||
+      extracted.type === 'RATE_CHANGE' ||
+      (extracted.estimated_amount_inr && extracted.estimated_amount_inr >= 100000);
+
+    const status = needsConfirm ? 'PENDING_CONFIRM' : 'OPEN';
+    const item = await insertOpsItem({
+      id: crypto.randomUUID(),
+      type: extracted.type,
       status,
-      party_name: extracted.party_name || null,
-      summary: extracted.summary || body.slice(0, 120),
-      quantity: extracted.quantity || null,
-      old_rate: extracted.old_rate || null,
-      new_rate: extracted.new_rate || null,
-      estimated_amount_inr: extracted.estimated_amount_inr || null,
-      owner: extracted.owner || 'Unassigned',
-      due_at: extracted.due_at || null,
-      urgency: extracted.urgency || 'MEDIUM',
-      confidence: extracted.confidence ?? 0.85,
-      raw_text: body,
-      source: extracted.source || 'Twilio Webhook',
-      created_at: nowIso,
-      created_at_millis: nowMs,
-    };
+      urgency: extracted.urgency,
+      party_name: extracted.party_name,
+      summary: extracted.summary,
+      quantity: extracted.quantity,
+      old_rate: extracted.old_rate,
+      new_rate: extracted.new_rate,
+      estimated_amount_inr: extracted.estimated_amount_inr,
+      owner: extracted.owner,
+      due_at: extracted.due_at,
+      confidence: extracted.confidence,
+      source: extracted.source,
+      sender_phone: from,
+      sender_name: senderName,
+      raw_text: rawText,
+      created_at: new Date().toISOString()
+    });
 
-    memoryItems.push(item);
-    if (hasSupabase()) {
-      const inserted = await supabaseFetch('ops_items', {
-        method: 'POST',
-        body: JSON.stringify({
-          message_sid: item.message_sid,
-          sender_phone: item.sender_phone,
-          type: item.type,
-          status: item.status,
-          party_name: item.party_name,
-          summary: item.summary,
-          quantity: item.quantity,
-          old_rate: item.old_rate,
-          new_rate: item.new_rate,
-          estimated_amount_inr: item.estimated_amount_inr,
-          owner: item.owner,
-          due_at: item.due_at,
-          urgency: item.urgency,
-          confidence: item.confidence,
-          raw_text: item.raw_text,
-          source: item.source,
-        }),
-      });
-      if (inserted?.[0]?.id) item.id = inserted[0].id;
-    }
+    await recordRawMessage({
+      id: crypto.randomUUID(),
+      message_sid: messageSid,
+      sender_phone: from,
+      sender_name: senderName,
+      raw_text: rawText,
+      direction: 'INBOUND',
+      classification: extracted.type,
+      status_label: needsConfirm ? 'Awaiting YES/NO Confirm' : `${extracted.source} · Guardrail`,
+      created_at: new Date().toISOString()
+    });
 
     const label = item.party_name ? `${item.party_name} — ` : '';
     const reply = needsConfirm
       ? `Confirmation needed (${item.type}): ${label}${item.summary}. Reply YES to confirm or NO to cancel.`
       : `Ticket raised #${item.id.slice(0, 4).toUpperCase()} (${item.type}): ${label}${item.summary} · Owner: ${item.owner}`;
-    const outboundBadge = needsConfirm ? `${item.source} · Guardrail` : item.source;
-    memoryMessages.push({
-      id: crypto.randomUUID(),
-      sender_phone: from,
-      body: reply,
-      direction: 'OUTBOUND',
-      route_badge: outboundBadge,
-      linked_ops_item_id: item.id,
-      created_at: new Date().toISOString(),
-      created_at_millis: Date.now(),
-    });
-    if (hasSupabase()) {
-      await supabaseFetch('raw_messages', {
-        method: 'POST',
-        body: JSON.stringify({
-          sender_phone: from,
-          body: reply,
-          direction: 'OUTBOUND',
-          route_badge: outboundBadge,
-          linked_ops_item_id: item.id,
-        }),
-      });
-    }
-    return twimlReply(res, reply);
+
+    return twimlResponse(res, reply);
   } catch (err) {
-    console.error('CURA Webhook error (safe 200 returned):', err);
-    return twimlReply(res, 'CURA received your message and is retrying. Please try again in a moment.');
+    console.error('[CURA] Webhook error:', err);
+    return twimlResponse(res, 'CURA encountered a temporary error processing your message.');
   }
 };
