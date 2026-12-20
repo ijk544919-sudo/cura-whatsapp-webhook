@@ -165,6 +165,46 @@ Return strict JSON with keys:
 - confidence: number 0.0 to 1.0`;
 
   try {
+    const models = ['gemini-2.0-flash', 'gemini-1.5-flash', 'gemini-2.5-flash'];
+    let resp = null;
+    let lastStatus = 404;
+    for (const model of models) {
+      const attempt = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: { responseMimeType: 'application/json', temperature: 0.1 }
+          })
+        }
+      );
+      if (attempt.ok) {
+        resp = attempt;
+        break;
+      }
+      lastStatus = attempt.status;
+    }
+    if (!resp) throw new Error(`Gemini HTTP ${lastStatus}`);
+    const data = await resp.json();
+    const rawJson = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (!rawJson) throw new Error('Empty Gemini response');
+    const parsed = JSON.parse(rawJson);
+    return {
+      type: ['ORDER', 'BLOCKER', 'RATE_CHANGE', 'NOISE'].includes(parsed.type) ? parsed.type : 'ORDER',
+      party_name: parsed.party_name || null,
+      summary: parsed.summary || rawText.slice(0, 120),
+      quantity: parsed.quantity || null,
+      old_rate: parsed.old_rate || null,
+      new_rate: parsed.new_rate || null,
+      estimated_amount_inr: Number.isFinite(Number(parsed.estimated_amount_inr)) ? Number(parsed.estimated_amount_inr) : null,
+      owner: parsed.owner || senderName || 'Unassigned',
+      due_at: parsed.due_at || null,
+      urgency: ['HIGH', 'MEDIUM', 'LOW'].includes(parsed.urgency) ? parsed.urgency : 'MEDIUM',
+      confidence: typeof parsed.confidence === 'number' ? parsed.confidence : 0.8,
+      source: 'Gemini'
+    };
     const resp = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
       {
@@ -244,6 +284,7 @@ async function recordRawMessage(msg) {
 
   if (hasSupabase()) {
     try {
+      msg = { ...msg, body: msg.raw_text || '' };
       await supabaseFetch('raw_messages', {
         method: 'POST',
         headers: { Prefer: 'return=minimal' },
